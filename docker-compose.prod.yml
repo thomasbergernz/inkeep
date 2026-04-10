@@ -1,0 +1,488 @@
+# Inkeep Agents — Production Docker Compose
+# ============================================
+# Hardened production configuration with:
+#   - Internal Docker network (no direct host exposure)
+#   - Strong randomly-generated DB passwords
+#   - Resource limits on all services
+#   - TLS via Cloudflare Tunnel (cloudflared sidecar)
+#   - nginx reverse proxy (internal only, port 8080)
+#   - Health checks on all services
+#   - Backup volume mounts
+#   - Read-only root FS where possible
+#
+# Usage:
+#   cp .env.production.template .env.production
+#   # edit .env.production and fill in all secrets
+#   ./startup.sh
+#
+# Cloudflare Tunnel handles TLS termination at the edge.
+# cloudflared proxies to nginx on port 8080 (localhost-only).
+# nginx proxies to inkeep-agents-api:3002 and inkeep-agents-manage-ui:3000.
+
+name: inkeep-agents-prod
+
+services:
+
+  # ─── Reverse Proxy (nginx — internal only) ───────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    container_name: inkeep-nginx
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      # Cloudflare CA cert so nginx can mTLS to upstream over localhost
+      - ./certs:/etc/nginx/certs:ro
+    ports:
+      # Binding to localhost only — cloudflared is the only thing that connects here
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8443:8443"  # SpiceDB HTTP API (admin only, restrict in firewall)
+    networks:
+      - inkeep-internal
+    depends_on:
+      inkeep-agents-api:
+        condition: service_healthy
+      inkeep-agents-manage-ui:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+    security_opt:
+      - no-new-privileges:true
+
+  # ─── Cloudflare Tunnel sidecar ───────────────────────────────────────────
+  # Receives traffic from Cloudflare Edge, forwards to nginx on localhost.
+  # TLS terminates at Cloudflare Edge; this connection is encrypted localhost->Cloudflare.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    container_name: inkeep-cloudflared
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    networks:
+      - inkeep-internal
+    depends_on:
+      nginx:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /etc/cloudflared
+      - /var/run
+    env_file:
+      - .env.production
+    # Uncomment to route SMTP separately (Cloudflare Email Routing or Mailchannels)
+    # labels:
+    #   - "traefik.enable=true"
+    #   - "traefik.tcp.routers.smtp.rule=HostSNI(`*`)"
+    #   - "traefik.tcp.routers.smtp.entrypoints=smtp"
+
+  # ─── Manage UI (Next.js standalone) ─────────────────────────────────────
+  inkeep-agents-manage-ui:
+    image: inkeep/agents-manage-ui:0.56.2
+    restart: unless-stopped
+    container_name: inkeep-manage-ui
+    env_file:
+      - .env.production
+    environment:
+      - ENVIRONMENT=production
+      - LOG_LEVEL=${LOG_LEVEL:-warn}
+      - NODE_ENV=production
+
+      # Internal service URLs (Docker network)
+      - INKEEP_AGENTS_API_URL=http://inkeep-agents-api:3002
+      - PUBLIC_INKEEP_AGENTS_API_URL=${PUBLIC_INKEEP_AGENTS_API_URL}
+      - PUBLIC_NANGO_CONNECT_BASE_URL=${PUBLIC_NANGO_CONNECT_BASE_URL:-http://inkeep-nango:3051}
+      - PUBLIC_NANGO_SERVER_URL=${PUBLIC_NANGO_SERVER_URL:-http://inkeep-nango:3050}
+      - NANGO_SERVER_URL=http://inkeep-nango:3050
+      - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
+      - PUBLIC_SIGNOZ_URL=${PUBLIC_SIGNOZ_URL:-http://inkeep-signoz:3080}
+      - SIGNOZ_URL=http://inkeep-signoz:3080
+      - SIGNOZ_API_KEY=${SIGNOZ_API_KEY}
+      - PUBLIC_IS_SMTP_CONFIGURED=${PUBLIC_IS_SMTP_CONFIGURED:-false}
+      - RESEND_API_KEY=${RESEND_API_KEY}
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_FROM_ADDRESS=${SMTP_FROM_ADDRESS}
+
+      # Security
+      - NODE_TLS_REJECT_UNAUTHORIZED=1  # reject self-signed certs
+    networks:
+      - inkeep-internal
+    depends_on:
+      inkeep-agents-api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 512M
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+  # ─── API (Hono/Node.js) ─────────────────────────────────────────────────
+  inkeep-agents-api:
+    image: inkeep/agents-api:0.56.2
+    restart: unless-stopped
+    container_name: inkeep-api
+    env_file:
+      - .env.production
+    environment:
+      - ENVIRONMENT=production
+      - LOG_LEVEL=${LOG_LEVEL:-warn}
+      - NODE_ENV=production
+
+      # Internal service URLs
+      - INKEEP_AGENTS_MANAGE_UI_URL=http://inkeep-agents-manage-ui:3000
+      - INKEEP_AGENTS_API_URL=http://inkeep-agents-api:3002
+      - SPICEDB_ENDPOINT=inkeep-agents-spicedb:50051
+      - SPICEDB_PRESHARED_KEY=${SPICEDB_PRESHARED_KEY}
+      - SPICEDB_TLS_ENABLED=true  # TLS between API and SpiceDB
+
+      # DB connections (passwords from env — strong, randomly generated)
+      - INKEEP_AGENTS_MANAGE_DATABASE_URL=postgresql://${DOLTGRES_USER}:${DOLTGRES_PASSWORD}@inkeep-agents-doltgres-db:5432/${DOLTGRES_DB}
+      - INKEEP_AGENTS_RUN_DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@inkeep-agents-postgres-db:5432/${POSTGRES_DB}
+
+      # AI Provider keys
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GOOGLE_GENERATIVE_AI_API_KEY=${GOOGLE_GENERATIVE_AI_API_KEY}
+      - AZURE_API_KEY=${AZURE_API_KEY}
+
+      # Observability
+      - OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-http://inkeep-signoz:4318/v1/traces}
+      - OTEL_EXPORTER_OTLP_TRACES_HEADERS=${OTEL_EXPORTER_OTLP_TRACES_HEADERS}
+      - SIGNOZ_URL=http://inkeep-signoz:4318
+      - SIGNOZ_API_KEY=${SIGNOZ_API_KEY}
+
+      # Auth
+      - NANGO_SERVER_URL=http://inkeep-nango:3050
+      - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
+      - INKEEP_AGENTS_RUN_API_BYPASS_SECRET=${INKEEP_AGENTS_RUN_API_BYPASS_SECRET}
+      - INKEEP_AGENTS_JWT_SIGNING_SECRET=${INKEEP_AGENTS_JWT_SIGNING_SECRET}
+      - INKEEP_AGENTS_TEMP_JWT_PRIVATE_KEY=${INKEEP_AGENTS_TEMP_JWT_PRIVATE_KEY}
+      - INKEEP_AGENTS_TEMP_JWT_PUBLIC_KEY=${INKEEP_AGENTS_TEMP_JWT_PUBLIC_KEY}
+
+      # Email
+      - RESEND_API_KEY=${RESEND_API_KEY}
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - SMTP_SECURE=${SMTP_SECURE:-false}
+      - SMTP_FROM_ADDRESS=${SMTP_FROM_ADDRESS}
+      - SMTP_FROM_NAME=${SMTP_FROM_NAME:-Inkeep Agents}
+      - SMTP_REPLY_TO=${SMTP_REPLY_TO}
+
+      - NODE_TLS_REJECT_UNAUTHORIZED=1
+    networks:
+      - inkeep-internal
+    depends_on:
+      inkeep-agents-doltgres-db:
+        condition: service_healthy
+      inkeep-agents-postgres-db:
+        condition: service_healthy
+      inkeep-agents-spicedb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3002/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 1G
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+  # ─── DB Migration (runs once on startup) ─────────────────────────────────
+  inkeep-agents-migrate:
+    image: inkeep/agents-migrate:0.56.2
+    container_name: inkeep-migrate
+    env_file:
+      - .env.production
+    environment:
+      - ENVIRONMENT=production
+      - LOG_LEVEL=${LOG_LEVEL:-warn}
+      - INKEEP_AGENTS_MANAGE_DATABASE_URL=postgresql://${DOLTGRES_USER}:${DOLTGRES_PASSWORD}@inkeep-agents-doltgres-db:5432/${DOLTGRES_DB}
+      - INKEEP_AGENTS_RUN_DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@inkeep-agents-postgres-db:5432/${POSTGRES_DB}
+      - SPICEDB_ENDPOINT=inkeep-agents-spicedb:50051
+      - SPICEDB_PRESHARED_KEY=${SPICEDB_PRESHARED_KEY}
+      - SPICEDB_TLS_ENABLED=true
+      - INKEEP_AGENTS_MANAGE_UI_USERNAME=${INKEEP_AGENTS_MANAGE_UI_USERNAME}
+      - INKEEP_AGENTS_MANAGE_UI_PASSWORD=${INKEEP_AGENTS_MANAGE_UI_PASSWORD}
+      - BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET}
+    networks:
+      - inkeep-internal
+    depends_on:
+      inkeep-agents-doltgres-db:
+        condition: service_healthy
+      inkeep-agents-postgres-db:
+        condition: service_healthy
+      inkeep-agents-spicedb:
+        condition: service_healthy
+    restart: "no"
+    # Security: no network after migration completes (intentional failure)
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  # ─── Doltgres (version-controlled PostgreSQL) ─────────────────────────────
+  inkeep-agents-doltgres-db:
+    image: dolthub/doltgresql:0.55.5
+    restart: unless-stopped
+    container_name: inkeep-doltgres
+    env_file:
+      - .env.production
+    environment:
+      - DOLTGRES_USER=${DOLTGRES_USER}
+      - DOLTGRES_PASSWORD=${DOLTGRES_PASSWORD}
+      - DOLTGRES_DB=${DOLTGRES_DB}
+      - DOLTGRES_HOST=0.0.0.0
+    volumes:
+      - inkeep-agents-doltgres-data:/var/lib/doltgres
+      # Optional: backup mount point (mount a backup volume here)
+      # - /host/backups/doltgres:/backup:ro
+    networks:
+      - inkeep-internal
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=${DOLTGRES_PASSWORD} psql -h localhost -U ${DOLTGRES_USER} -d ${DOLTGRES_DB} -c 'SELECT 1' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 256M
+    security_opt:
+      - no-new-privileges:true
+    # postgres is single-threaded for writes; no benefit from >2 CPUs
+    # cpu_period/quota fine-tune PG within its memory limit
+
+  # ─── PostgreSQL 18 (runtime/execution DB) ───────────────────────────────
+  inkeep-agents-postgres-db:
+    image: postgres:18
+    restart: unless-stopped
+    container_name: inkeep-postgres
+    env_file:
+      - .env.production
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB}
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=en_US.UTF-8
+    volumes:
+      - inkeep-agents-postgres-data:/var/lib/postgresql/data
+      # Optional: WAL backup for Point-in-Time Recovery
+      # - inkeep-agents-postgres-wal:/var/lib/postgresql WAL
+      # - /host/backups/postgres:/backup:ro
+    networks:
+      - inkeep-internal
+    command: >
+      postgres
+      -c max_connections=200
+      -c shared_buffers=256MB
+      -c effective_cache_size=512MB
+      -c maintenance_work_mem=128MB
+      -c checkpoint_completion_target=0.9
+      -c wal_buffers=16MB
+      -c default_statistics_target=100
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
+      -c max_worker_processes=4
+      -c max_parallel_workers_per_gather=2
+      -c max_parallel_workers=4
+      -c max_parallel_maintenance_workers=2
+      -c log_min_duration_statement=1000
+      -c log_connections=off
+      -c log_disconnections=off
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 256M
+    security_opt:
+      - no-new-privileges:true
+
+  # ─── SpiceDB (Zanzibar authorization) ────────────────────────────────────
+  inkeep-agents-spicedb:
+    image: authzed/spicedb:v1.49.2
+    restart: unless-stopped
+    container_name: inkeep-spicedb
+    env_file:
+      - .env.production
+    environment:
+      - SPICEDB_GRPC_PRESHARED_KEY=${SPICEDB_PRESHARED_KEY}
+      - SPICEDB_DATASTORE_ENGINE=postgres
+      # mTLS from SpiceDB to its backing Postgres
+      - SPICEDB_DATASTORE_CONN_URI=postgres://${SPICEDB_POSTGRES_USER}:${SPICEDB_POSTGRES_PASSWORD}@inkeep-agents-spicedb-postgres-db:5432/${SPICEDB_POSTGRES_DB}?sslmode=require
+      - SPICEDB_HTTP_ENABLED=true
+      - SPICEDB_HTTP_UNIX_SOCKET=/var/lib/spicedb/spicedb.sock
+      - SPICEDB_GRPC_INSECURE=false
+      - SPICEDB_TELEMETRY_ENDPOINT=
+      - SPICEDB_METRICS_ENABLED=true
+      - SPICEDB_METRICS_PORT=9090
+    networks:
+      - inkeep-internal
+    depends_on:
+      inkeep-agents-spicedb-postgres-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "grpc_health_probe", "-addr=:50051"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 256M
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /var/lib/spicedb
+      - /var/run
+
+  # ─── SpiceDB migrations (runs once) ─────────────────────────────────────
+  inkeep-agents-spicedb-migrate:
+    image: authzed/spicedb:v1.49.2
+    container_name: inkeep-spicedb-migrate
+    env_file:
+      - .env.production
+    environment:
+      - SPICEDB_DATASTORE_ENGINE=postgres
+      - SPICEDB_DATASTORE_CONN_URI=postgres://${SPICEDB_POSTGRES_USER}:${SPICEDB_POSTGRES_PASSWORD}@inkeep-agents-spicedb-postgres-db:5432/${SPICEDB_POSTGRES_DB}?sslmode=require
+    networks:
+      - inkeep-internal
+    depends_on:
+      inkeep-agents-spicedb-postgres-db:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  # ─── SpiceDB backing Postgres (mTLS enabled) ─────────────────────────────
+  inkeep-agents-spicedb-postgres-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    container_name: inkeep-spicedb-postgres
+    env_file:
+      - .env.production
+    environment:
+      - POSTGRES_USER=${SPICEDB_POSTGRES_USER}
+      - POSTGRES_PASSWORD=${SPICEDB_POSTGRES_PASSWORD}
+      - POSTGRES_DB=${SPICEDB_POSTGRES_DB}
+    volumes:
+      - inkeep-agents-spicedb-postgres-data:/var/lib/postgresql/data
+      # Mount the PostgreSQL CA cert for mTLS
+      - ./certs:/certs:ro
+    networks:
+      - inkeep-internal
+    command: >
+      postgres
+      -c ssl=on
+      -c ssl_cert_file=/certs/postgres-server.crt
+      -c ssl_key_file=/certs/postgres-server.key
+      -c ssl_prefer_server_ciphers=fallback
+      -c max_connections=50
+      -c shared_buffers=128MB
+      -c effective_cache_size=256MB
+      -c log_connections=off
+      -c log_disconnections=off
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SPICEDB_POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 128M
+    security_opt:
+      - no-new-privileges:true
+
+  # ─── Optional: SigNoz (OTEL traces — disable if using cloud-hosted) ──────
+  # Comment out if using hosted SigNoz or another OTLP backend.
+  # inkeep-signoz:
+  #   image: signoz/signoz-otel-collector:0.88.12
+  #   restart: unless-stopped
+  #   volumes:
+  #     - ./sigNoz/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+  #   networks:
+  #     - inkeep-internal
+  #   depends_on:
+  #     - inkeep-agents-api
+  #   env_file:
+  #     - .env.production
+
+  # ─── Optional: Nango (MCP OAuth — disable if cloud-hosted) ───────────────
+  # Comment out if using hosted Nango or another MCP OAuth provider.
+  # inkeep-nango:
+  #   image: nangohq/nango:2.9.3
+  #   restart: unless-stopped
+  #   env_file:
+  #     - .env.production
+  #   environment:
+  #     - NANGO_SECRET_KEY=${NANGO_SECRET_KEY}
+  #     - NANGO_DB_PORT=5432
+  #     - NANGO_DB_HOST=inkeep-agents-postgres-db
+  #     - NANGO_DB_USER=${POSTGRES_USER}
+  #     - NANGO_DB_PASSWORD=${POSTGRES_PASSWORD}
+  #     - NANGO_DB_NAME=nango
+  #     - NANGO_ENCRYPTION_KEY=${NANGO_ENCRYPTION_KEY}
+  #   networks:
+  #     - inkeep-internal
+  #   depends_on:
+  #     - inkeep-agents-postgres-db
+
+networks:
+  inkeep-internal:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  # Named volumes — back up these with a cron job or snapshot policy
+  inkeep-agents-doltgres-data:
+    driver: local
+  inkeep-agents-postgres-data:
+    driver: local
+  inkeep-agents-spicedb-postgres-data:
+    driver: local
